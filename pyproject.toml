@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "classroom-live-spiele"
+version = "0.1.0"
+description = "Live-Spiele als Classroom-Plugin inklusive Legacy-Broker und Marketplace-Launch"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+dependencies = ["classroom-core==0.5.0", "fastapi"]
+
+[project.optional-dependencies]
+test = ["pytest", "httpx", "classroom-frontend==0.5.0"]
+
+[project.entry-points."classroom.plugins"]
+live-spiele = "classroom_live_spiele.plugin:register"
+
+[project.urls]
+Repository = "https://github.com/asbl/classroom-live-spiele"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+namespaces = true
+
+[tool.setuptools.package-data]
+classroom_live_spiele = ["static/*"]
