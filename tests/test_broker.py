@@ -269,3 +269,40 @@ def test_create_app_login_gruppen_post_qr_und_schuelerlink(classroom_client):
     assert beitritt.status_code == 200
     assert 'value="300001"' in beitritt.text
     assert 'value="klasse-g01"' in beitritt.text
+
+
+def test_kopfuebung_als_klassenspiel(classroom_client, tmp_path, monkeypatch):
+    """Nur veröffentlichte Kopfübungen, Lösungen nur an den Spieledienst und nie an den Browser."""
+    import json
+    client, _, _ = classroom_client
+    ordner = tmp_path / "web/klasse-05"
+    (ordner / "tests").mkdir(parents=True)
+    test = {"schema": "classroom.test/1", "titel": "Kopfübung <1>", "kompetenzen": [{"id": "plus", "titel": "Plus", "aufgaben": [
+        {"typ": "eingabe", "text": "Rechne", "erklaerung": "GEHEIM", "felder": [{"vor": "1 + 1 =", "loesung": 2}]}]}]}
+    for name in ("ku", "sd"):
+        (ordner / f"tests/{name}.json").write_text(json.dumps(test))
+    (ordner / "manifest.json").write_text(json.dumps({"schema": 1, "klasse": "klasse-05", "stunden": [
+        {"id": "eins", "titel": "S", "datum": "2026-12-01", "uebungen": [
+            {"set": "ku", "titel": "Kopfübung <1>", "art": "Kopfübung", "url": "/klasse-05/tests/ku.json"},
+            {"set": "sd", "titel": "Selbsttest", "url": "/klasse-05/tests/sd.json"}]}]}))
+    from dataclasses import replace
+    client.app.state.settings = replace(client.app.state.settings, webroot=tmp_path / "web")
+    gesendet = []
+
+    def reservieren(current, raum, owner, legacy, kopfuebung=None):
+        gesendet.append(kopfuebung)
+        return {"ok": True, "raum": raum, "code": "300001", "legacy": legacy}
+    monkeypatch.setattr(spiele, "_raum_reservieren", reservieren)
+    client.post("/classroom/login", data={"username": "admin", "password": ADMIN_PASSWORT})
+    seite = client.get("/classroom/spiele").text
+    assert "value='klasse-05/ku'>Kopfübung &lt;1&gt;" in seite and "klasse-05/sd" not in seite
+    form = {"spiel": "gipfel", "modus": "gemeinsam", "raum": "klasse"}
+    for falsch in ("", "klasse-05/sd", "../x", "klasse-05/ku/x"):
+        assert client.post("/classroom/spiele/start", data={**form, "kopfuebung": falsch}).status_code == 400
+    assert gesendet == []
+    antwort = client.post("/classroom/spiele/start", data={**form, "kopfuebung": "klasse-05/ku"})
+    assert antwort.status_code == 200 and "/spiele/gipfel?" in antwort.text and "GEHEIM" not in antwort.text
+    paket, = gesendet
+    assert paket["titel"] == "Kopfübung <1>" and paket["aufgaben"][0]["wertung"]["felder"][0]["loesung"] == ["2"]
+    client.post("/classroom/spiele/start", data={**form, "spiel": "bingo"})
+    assert gesendet[-1] is None

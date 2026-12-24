@@ -21,6 +21,9 @@ from fastapi import Request
 from fastapi.responses import HTMLResponse
 
 from classroom_core import plugins
+from classroom_core.catalog import classroom_reader
+from classroom_core.catalog.schema_v1 import test_pfad
+from classroom_core.kompetenztest import TestFehler, lade_test, neuer_seed, spielaufgaben, test_bytes
 from classroom_core.totp import qr_svg
 
 from .config import aus_umgebung
@@ -28,6 +31,7 @@ from .config import aus_umgebung
 STIL = '<link rel="stylesheet" href="/live-spiele.css">'
 RAUM_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9_]|-){0,39}")
 SPIELE = {
+    "gipfel": "Gemeinsam zum Gipfel (Kopfübung)",
     "quiz": "Abenteuer: Das verschwundene Licht",
     "bingo": "Zahlen-Bingo",
     "wer-bin-ich": "Wer bin ich?",
@@ -39,8 +43,56 @@ HOSTING_SPIELE = {key: label for key, label in SPIELE.items() if key != "scorebo
 MAX_GRUPPEN = 32  # Fachliche Klassengrenze, bewusst synchron mit Scoreboard und Unterrichtsdoku.
 
 
+# Der Spieledienst und sein nginx nehmen höchstens 64 KiB je Anfrage an.
+MAX_KOPFUEBUNG = 60 * 1024
+
+
 class SpieleFehler(Exception):
     pass
+
+
+def _kopfuebungen(settings) -> dict[str, tuple[str, str]]:
+    """{Klasse/Name: (Klasse, Titel)} der veröffentlichten Kopfübungen, neueste Stunde zuerst."""
+    reader, out = classroom_reader(settings), {}
+    for klasse in reader.scopes():
+        stunden = (reader.manifest_v1(klasse) or {}).get("stunden") or []
+        for stunde in sorted(stunden, key=lambda s: s.get("datum") or "", reverse=True):
+            for uebung in stunde.get("uebungen") or []:
+                test = test_pfad(urlsplit(uebung.get("url") or "").path, klasse)
+                if test and uebung.get("art") == "Kopfübung":
+                    titel = uebung.get("titel_alt") or uebung.get("titel") or test[1]
+                    out.setdefault(f"{test[0]}/{test[1]}", (klasse, titel))
+    return out
+
+
+def _kopfuebung(settings, auswahl: str) -> dict:
+    """Gezogene Aufgaben samt Lösungen, nur für den Spieledienst."""
+    if auswahl not in _kopfuebungen(settings):
+        raise SpieleFehler("Bitte eine Kopfübung auswählen.")
+    data = test_bytes(settings, *auswahl.split("/"))
+    try:
+        test = lade_test(data) if data is not None else None
+    except TestFehler:
+        test = None
+    aufgaben = spielaufgaben(test, neuer_seed())[:40] if test else []
+    if not aufgaben:
+        raise SpieleFehler("Diese Kopfübung lässt sich nicht als Klassenspiel öffnen.")
+    paket = {"titel": test.titel, "aufgaben": aufgaben}
+    if len(json.dumps(paket)) > MAX_KOPFUEBUNG:
+        raise SpieleFehler("Diese Kopfübung ist für das Klassenspiel zu umfangreich.")
+    return paket
+
+
+def _kopfuebungswahl(settings) -> str:
+    klassen: dict[str, list[str]] = {}
+    for wert, (klasse, titel) in _kopfuebungen(settings).items():
+        klassen.setdefault(klasse, []).append(f"<option value='{html.escape(wert)}'>{html.escape(titel)}</option>")
+    if not klassen:
+        return "<p class='hinweis'>Für „Gemeinsam zum Gipfel“ ist noch keine Kopfübung veröffentlicht.</p>"
+    gruppen = "".join(f"<optgroup label='Klasse {html.escape(k.removeprefix('klasse-').lstrip('0'))}'>{''.join(o)}</optgroup>"
+                      for k, o in sorted(klassen.items()))
+    return ("<label>Kopfübung (nur für „Gemeinsam zum Gipfel“)<select name='kopfuebung'>"
+            f"<option value=''>Bitte wählen</option>{gruppen}</select></label>")
 
 
 def _einstellungen(app):
@@ -98,7 +150,7 @@ def spiele_page(request: Request, app, host) -> HTMLResponse:
 <h2>Schüler: einem Spiel beitreten</h2>
 <p>Den vier- oder sechsstelligen Code und den Raumnamen nennt die Lehrkraft. Wähle dasselbe Spiel wie am Beamer.</p>
 <form method="get" action="{pad}">
-  <label>Spiel<select name="spiel" required>{_optionen()}</select></label>
+  <label>Spiel<select name="spiel" required>{_optionen(ausgewaehlt="quiz")}</select></label>
   <label>Beitrittscode<input name="code" value="{html.escape(code)}" inputmode="numeric"
     pattern="[0-9]{{4,6}}" maxlength="6" autocomplete="off" required></label>
   <label>Raum<input name="raum" value="{html.escape(raum)}" pattern="[A-Za-z0-9](?:[A-Za-z0-9_]|-){{0,39}}"
@@ -125,7 +177,8 @@ Die Administration muss OM_SPIELE_FERN_URL, OM_SPIELE_FERN_CODE und OM_SPIELE_FE
         lehrkraft = f"""
 <h2>Lehrkraft: Spiel und Raummodus vorbereiten</h2>
 <form method="post" action="/classroom/spiele/start">
-  <label>Spiel<select name="spiel" required>{_optionen(HOSTING_SPIELE)}</select></label>
+  <label>Spiel<select name="spiel" required>{_optionen(HOSTING_SPIELE, "quiz")}</select></label>
+  {_kopfuebungswahl(app.state.settings)}
   <label>Modus<select name="modus" required>
     <option value="gemeinsam">Gemeinsamer Klassenraum (ein Beamer)</option>
     <option value="gruppen">Getrennte Gruppenräume</option>
@@ -198,7 +251,8 @@ def _owner_id(settings, username: str) -> str:
     return hashlib.sha256((settings.spiele_fern_admin + "\0" + username).encode("utf-8")).hexdigest()[:16]
 
 
-def _raum_reservieren(settings, raum: str, owner: str, legacy: bool) -> dict:
+def _raum_reservieren(settings, raum: str, owner: str, legacy: bool,
+                     kopfuebung: dict | None = None) -> dict:
     ziel = urlsplit(settings.spiele_fern_url)
     verbindung = None
     try:
@@ -215,7 +269,8 @@ def _raum_reservieren(settings, raum: str, owner: str, legacy: bool) -> dict:
         }
         if ziel.scheme == "http":
             headers["X-Real-IP"] = "127.0.0.1"
-        body = json.dumps({"raum": raum, "owner": owner, "legacy": legacy})
+        body = json.dumps({"raum": raum, "owner": owner, "legacy": legacy,
+                           **({"kopfuebung": kopfuebung} if kopfuebung else {})})
         verbindung.request("POST", pfad, body=body, headers=headers)
         antwort = verbindung.getresponse()
         roh = antwort.read(4096)
@@ -236,7 +291,7 @@ def _raum_reservieren(settings, raum: str, owner: str, legacy: bool) -> dict:
 def _spiel_url(settings, raum: str, spiel: str | None = None, owner: str = "",
                kandidat: bool = False) -> str:
     pfad = "/spiele/" if spiel is None else (
-        "/spiele/quiz" if spiel == "quiz" else f"/spiele/g/{spiel}")
+        f"/spiele/{spiel}" if spiel in ("quiz", "gipfel") else f"/spiele/g/{spiel}")
     query = {"code": settings.spiele_fern_code, "raum": raum}
     if owner:
         query["owner"] = owner
@@ -299,10 +354,17 @@ async def spiele_start(request: Request, app, host) -> HTMLResponse:
     benutzer = host.benutzer(request)
     if not benutzer:
         return _fehler(request, app, host, "Bitte zuerst als Lehrkraft anmelden.", 401)
+    kopfuebung = None
+    if spiel == "gipfel":
+        try:
+            kopfuebung = await asyncio.to_thread(_kopfuebung, app.state.settings, str(form.get("kopfuebung") or ""))
+        except SpieleFehler as fehler:
+            return _fehler(request, app, host, str(fehler))
     if plugin:
         return await host.launch(request, plugin["id"], optionen={
             "raum": raum, "spiel": spiel, "modus": modus,
             "gruppen": gruppen, "kandidat": kandidat,
+            **({"kopfuebung": kopfuebung} if kopfuebung else {}),
         })
     owner = _owner_id(settings, benutzer)
     legacy = modus == "gemeinsam"
@@ -313,7 +375,7 @@ async def spiele_start(request: Request, app, host) -> HTMLResponse:
     try:
         cookie = await asyncio.to_thread(_admin_session, settings)
         reservierungen = await asyncio.gather(*(
-            asyncio.to_thread(_raum_reservieren, settings, group, owner, legacy)
+            asyncio.to_thread(_raum_reservieren, settings, group, owner, legacy, *([kopfuebung] if kopfuebung else []))
             for group in raeume
         ))
     except SpieleFehler:
