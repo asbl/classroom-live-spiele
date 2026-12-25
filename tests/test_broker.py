@@ -56,7 +56,7 @@ def classroom_client(tmp_path, monkeypatch):
     create_owner(settings, "admin", ADMIN_PASSWORT)
     cookie = SimpleCookie()
     cookie["fern_admin"] = ADMIN_TOKEN
-    monkeypatch.setattr(spiele, "_admin_session", lambda current: cookie)
+    monkeypatch.setattr(spiele, "_admin_session", lambda current, owner: cookie)
     calls = []
 
     def reservieren(current, raum, owner, legacy):
@@ -98,7 +98,7 @@ def _start(monkeypatch, form, host="classroom.example.org", user="lehrkraft", co
     monkeypatch.setattr(spiele, "_spiele_plugin", lambda app: None)
     cookie = SimpleCookie()
     cookie["fern_admin"] = "geheimes-admin-token"
-    monkeypatch.setattr(spiele, "_admin_session", lambda settings: cookie)
+    monkeypatch.setattr(spiele, "_admin_session", lambda settings, owner: cookie)
     einstellungen = _settings()
     app = SimpleNamespace(state=SimpleNamespace(
         settings=einstellungen, live_spiele_settings=einstellungen))
@@ -306,3 +306,38 @@ def test_kopfuebung_als_klassenspiel(classroom_client, tmp_path, monkeypatch):
     assert paket["titel"] == "Kopfübung <1>" and paket["aufgaben"][0]["wertung"]["felder"][0]["loesung"] == ["2"]
     client.post("/classroom/spiele/start", data={**form, "spiel": "bingo"})
     assert gesendet[-1] is None
+
+
+def test_admin_session_reicht_nie_das_hauptgeheimnis_weiter():
+    """Gegen einen echten HTTP-Dienst: zufällige Sitzung ja, Hauptgeheimnis eines alten Dienstes nein."""
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    empfangen = []
+
+    class Dienst(BaseHTTPRequestHandler):
+        cookie = "zufall"
+
+        def do_POST(self):
+            empfangen.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            self.send_response(200)
+            self.send_header("Set-Cookie", "fern_admin=" + self.cookie)
+            self.end_headers()
+            self.wfile.write(b'{"ok": true}')
+
+        def log_message(self, *_):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Dienst)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        settings = SimpleNamespace(spiele_fern_url=f"http://127.0.0.1:{server.server_port}", spiele_fern_code="1234",
+                                   spiele_fern_admin=ADMIN_TOKEN)
+        assert spiele._admin_session(settings, "lk-a")["fern_admin"].value == "zufall"
+        assert empfangen == [{"owner": "lk-a"}]
+        Dienst.cookie = ADMIN_TOKEN
+        with pytest.raises(spiele.SpieleFehler):
+            spiele._admin_session(settings, "lk-a")
+    finally:
+        server.shutdown()

@@ -1,7 +1,8 @@
 """Live-Spiele im Classroom: öffentlicher Schülerbeitritt und Lehrer-Broker.
 
 Der Broker nutzt die vorhandene Classroom-Session. Das Admin-Token des separaten
-Spiele-Dienstes bleibt serverseitig; der Browser erhält nur dessen HttpOnly-Cookie.
+Spiele-Dienstes bleibt serverseitig. Der Browser erhält eine zufällige, befristete Sitzung,
+die der Dienst an die Räume dieser Lehrkraft bindet.
 """
 
 from __future__ import annotations
@@ -205,7 +206,7 @@ einen eigenen sechsstelligen Code. Der Raumname wird dann um „-g01“, „-g02
     return antwort
 
 
-def _admin_session(settings) -> SimpleCookie:
+def _admin_session(settings, owner: str) -> SimpleCookie:
     """Internen Session-Austausch ohne Redirects und ohne Token in Fehlermeldungen."""
     ziel = urlsplit(settings.spiele_fern_url)
     verbindung = None
@@ -223,7 +224,7 @@ def _admin_session(settings) -> SimpleCookie:
         }
         if ziel.scheme == "http":
             headers["X-Real-IP"] = "127.0.0.1"
-        verbindung.request("POST", pfad, body="{}", headers=headers)
+        verbindung.request("POST", pfad, body=json.dumps({"owner": owner}), headers=headers)
         antwort = verbindung.getresponse()
         roh = antwort.read(4096)
         if antwort.status != 200:
@@ -233,8 +234,9 @@ def _admin_session(settings) -> SimpleCookie:
             raise SpieleFehler
         cookie = SimpleCookie()
         cookie.load(antwort.getheader("Set-Cookie") or "")
-        if "fern_admin" not in cookie or not hmac.compare_digest(
-                cookie["fern_admin"].value, settings.spiele_fern_admin):
+        # Ein älterer Spieledienst schickt hier sein Hauptgeheimnis. Das darf nie in den Browser.
+        if "fern_admin" not in cookie or not cookie["fern_admin"].value or hmac.compare_digest(
+                cookie["fern_admin"].value.encode(), settings.spiele_fern_admin.encode()):
             raise SpieleFehler
         return cookie
     except SpieleFehler:
@@ -373,7 +375,7 @@ async def spiele_start(request: Request, app, host) -> HTMLResponse:
     except SpieleFehler:
         return _fehler(request, app, host, "Die öffentliche Classroom-Adresse ist nicht konfiguriert.", 500)
     try:
-        cookie = await asyncio.to_thread(_admin_session, settings)
+        cookie = await asyncio.to_thread(_admin_session, settings, owner)
         reservierungen = await asyncio.gather(*(
             asyncio.to_thread(_raum_reservieren, settings, group, owner, legacy, *([kopfuebung] if kopfuebung else []))
             for group in raeume
