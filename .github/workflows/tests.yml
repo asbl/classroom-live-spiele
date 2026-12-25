@@ -16,8 +16,8 @@ jobs:
       - name: Host und Testabhängigkeiten installieren
         run: |
           python -m pip install pytest httpx \
-            'classroom-core @ https://github.com/asbl/classroom_core/archive/1e10383c270883ba627c30f912503bf062cb92c5.tar.gz' \
-            'classroom-frontend @ https://github.com/asbl/classroom_frontend/archive/9e731334b723273aec6446404482d85161feb095.tar.gz'
+            'classroom-core @ https://github.com/asbl/classroom_core/archive/7dadfdbe787535318c3db2e262b1430ab54f0ac2.tar.gz' \
+            'classroom-frontend @ https://github.com/asbl/classroom_frontend/archive/a64b4a6ebfc042be887155bde1f7e68695425178.tar.gz'
           python -m pip install --no-deps .
           python -m pip check
       - run: python -m pytest -q tests
